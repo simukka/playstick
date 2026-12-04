@@ -17,10 +17,13 @@ of it is load-bearing:
     library root, is a 400 with a sentence -- refused, not silently dropped, so
     a mis-configured admin app is a visible failure rather than a film that
     quietly never appears.
-  * the check is Library._under_root, the same realpath-and-compare that has
-    always stood between a stored path and mpv. It runs twice: once here before
-    a row is written, and again in Library._hydrate before a path is used. A
-    bug in either one alone cannot reach the filesystem.
+  * the check is realpath-and-compare (library.resolve_inside), on top of
+    Library._under_root's check of the text. It runs here before a row is
+    written, and again -- resolved -- by whoever opens the file: Player.start
+    for the film and its subtitles, the audio route for a soundtrack.
+    Library._hydrate checks only the text, because reading the table must
+    never wait on the share. A bug in any one alone cannot reach the
+    filesystem.
   * these routes are the only ones that accept a path in any form.
 
 There is still no authentication -- the CIDR allowlist is the whole control,
@@ -53,11 +56,14 @@ from .config import (
 )
 from .airplay import airplay_active, systemctl
 from . import tls
-from .library import Library
+from . import ws
+from .library import KINDS, Library, resolve_inside
 from .thumbs import placeholder_svg
 from .player import Busy
 from .projector import ProjectorError, Refused
+from . import draw as draw_mod
 from . import pointer as pointer_mod
+from . import profiles as profiles_mod
 from .projector import probe as projector_probe
 
 
@@ -119,6 +125,27 @@ def pointer_allowed():
         if _pointer_window[1] >= POINTER_MAX_RATE:
             return False
         _pointer_window[1] += 1
+        return True
+
+
+_draw_lock = threading.Lock()
+_draw_window = [0.0, 0]
+
+# Drawing requests per second, for everybody together. A painting phone sends
+# twenty-five and checks in twice more; this is four of them with room over.
+DRAW_MAX_RATE = 120
+
+
+def draw_allowed():
+    """The pointer's budget, with its own counter."""
+    now = time.monotonic()
+    with _draw_lock:
+        if now - _draw_window[0] >= 1.0:
+            _draw_window[0] = now
+            _draw_window[1] = 0
+        if _draw_window[1] >= DRAW_MAX_RATE:
+            return False
+        _draw_window[1] += 1
         return True
 
 
@@ -205,6 +232,19 @@ def _episode(entry):
     return {"series": series, "season": season, "episode": episode}
 
 
+# The systems a game may be, and the ROM extensions each one accepts. Checked at
+# the sync so a row can never name a core the stick does not have, and so a
+# file called .nes is never handed to the Game Boy core. GB and GBC share the
+# gambatte core, which plays either kind of cartridge, so a colour game whose
+# file is named .gb is accepted under 'gbc' too.
+GAME_SYSTEMS = {
+    "nes": (".nes",),
+    "gb": (".gb", ".gbc"),
+    "gbc": (".gb", ".gbc"),
+    "sms": (".sms",),
+}
+
+
 def _float_or_none(value):
     if isinstance(value, bool) or value is None:
         return None
@@ -268,6 +308,15 @@ class Handler(BaseHTTPRequestHandler):
     # The dot over the film. None in a daemon built without it -- the tests'
     # handler, say -- and the route then answers that nothing is drawn.
     pointer = None
+    # The shared drawing over the film (draw.py). None likewise.
+    drawing = None
+    # The game runner, or None on a daemon built without games. Its status is
+    # in /api/status and its phones are on /api/game/socket.
+    game = None
+    # The calibration wizard's projector side, and the profiles it saves. None
+    # in a daemon built without them, and the routes then answer 404.
+    calibration = None
+    profiles = None
 
     # BaseHTTPRequestHandler logs every request to stderr, i.e. into the
     # journal, and a page polling once a second per phone would be the only
@@ -376,7 +425,9 @@ class Handler(BaseHTTPRequestHandler):
             return state
         if airplay_active():
             return "airplay"
-        _order, _items, available, _at, _err = self.library.snapshot()
+        # The keeper's last answer, not a read of the table: this runs once a
+        # second per phone, and nothing on that path may wait on the share.
+        available, _at, _err = self.library.share()
         return "idle" if available else "unavailable"
 
     # -- routes
@@ -389,6 +440,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "not on the local network"}, 403)
         if path == "/api/time":
             return self._api_time()
+        if path == "/api/game/socket":
+            return self._api_game_socket()
+        if path == "/api/calibrate/socket":
+            return self._api_calibrate_socket()
+        if path == "/api/profiles":
+            return self._api_profiles()
+        if path.startswith("/api/profile/"):
+            return self._api_profile_get(path[len("/api/profile/"):])
         if path == "/":
             return self._serve_ui()
         if path == "/api/library":
@@ -403,6 +462,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_thumb(path[len("/api/thumb/"):])
         if path == "/api/status":
             return self._api_status()
+        if path == "/api/projector/settings":
+            return self._api_projector_settings()
         if PHONE_AUDIO:
             match = AUDIO_ROUTE_RE.match(path)
             if match:
@@ -443,10 +504,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_admin_tls_check()
         if path == "/api/projector/power":
             return self._api_projector_power()
+        if path == "/api/projector/setting":
+            return self._api_projector_setting()
         if path == "/api/clock/wake":
             return self._api_clock_wake()
         if path == "/api/pointer":
             return self._api_pointer()
+        if path == "/api/draw":
+            return self._api_draw()
+        if path == "/api/calibrate/start":
+            return self._api_calibrate_start()
+        if path.startswith("/api/profile/"):
+            return self._api_profile_save(path[len("/api/profile/"):])
         if path in ("/api/pause", "/api/resume"):
             self.player.set_pause(path.endswith("pause"))
             return self._api_status()
@@ -595,6 +664,13 @@ class Handler(BaseHTTPRequestHandler):
                         "season": items[ident]["season"],
                         "episode": items[ident]["episode"]}
                        if items[ident].get("series") else {}),
+                    # Absent on a film, so a film row is as it always was. On
+                    # a game, what puts it on the Games shelf, and the system
+                    # and player count the tile and the gamepad show.
+                    **({"kind": "game",
+                        "system": items[ident]["system"],
+                        "players": items[ident]["players"] or 1}
+                       if items[ident].get("kind") == "game" else {}),
                 }
                 for ident in order
             ],
@@ -784,6 +860,38 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"message": message,
                            "projector": self.projectionist.projector_status()})
 
+    def _api_projector_settings(self):
+        """The projector settings view: every setting the driver offers, read
+        off the projector now. Not part of /api/status on purpose -- that is
+        polled by every phone every few seconds, and this is a handful of
+        serial exchanges wanted only while the view is open."""
+        try:
+            return self._json(self.projectionist.projector_settings())
+        except Busy as exc:
+            return self._json({"error": str(exc)}, 409)
+        except ProjectorError as exc:
+            log("projector settings from the page: %s", exc)
+            return self._json({"error": "I couldn't reach the projector."}, 503)
+
+    def _api_projector_setting(self):
+        body = self._body()
+        name, value = body.get("name"), body.get("value")
+        if not isinstance(name, str) or not isinstance(value, str):
+            return self._json({"error": "name and value must be strings"}, 400)
+        try:
+            answer = self.projectionist.change_setting(name, value)
+        except Busy as exc:
+            return self._json({"error": str(exc)}, 409)
+        except Refused as exc:
+            # A value it echoed and then ignored, or one this model lacks --
+            # Component 2 on an AE4000. The detail is for the journal.
+            log("projector setting from the page: %s", exc)
+            return self._json({"error": "The projector didn't take that."}, 409)
+        except ProjectorError as exc:
+            log("projector setting from the page: %s", exc)
+            return self._json({"error": "I couldn't reach the projector."}, 503)
+        return self._json(answer)
+
     def _api_clock_wake(self):
         """Bring the idle clock back after it has blanked. It is drawn under
         whatever else has the screen, so while a film or a mirroring session
@@ -820,6 +928,130 @@ class Handler(BaseHTTPRequestHandler):
         shown = self.pointer.update(x, y, bool(body.get("on", True)),
                                     size=size, color=color)
         return self._json({"shown": shown})
+
+    def _api_draw(self):
+        """The shared drawing (draw.py). {"phone": id, "op": ...} where op is
+
+          "stroke": {"id": n, "tool", "color", "size", "points": [x, y, ...],
+                     "end": bool} -- ink, the pen down
+          "move":   {"x", "y", "tool", "color", "size"} -- the cursor, pen up
+          "sync", "clear", "leave"
+
+        and every reply says whether a film is up, how many are drawing, and
+        whether the drawing is full."""
+        body = self._body()
+        phone = body.get("phone")
+        if not isinstance(phone, str) or not profiles_mod.ID_RE.match(phone):
+            return self._json({"error": "which phone?"}, 400)
+        op = body.get("op", "stroke")
+        if op not in ("stroke", "move", "sync", "clear", "leave"):
+            return self._json({"error": "unknown op"}, 400)
+        args = None
+        if op in ("stroke", "move"):
+            tool = body.get("tool")
+            color, size = body.get("color", "red"), body.get("size", "m")
+            if (tool not in draw_mod.TOOLS or color not in draw_mod.COLORS
+                    or size not in draw_mod.SIZES[tool]):
+                return self._json({"error": "unknown tool, colour or size"},
+                                  400)
+            flat = (body.get("points", []) if op == "stroke"
+                    else [body.get("x"), body.get("y")])
+            if (not isinstance(flat, list) or len(flat) % 2
+                    or len(flat) > 2 * draw_mod.MAX_BATCH):
+                return self._json({"error": "points are x, y pairs"}, 400)
+            # A bool is an int to float(), and json.loads takes NaN; neither
+            # is a place on a screen.
+            if any(isinstance(v, bool) or not isinstance(v, (int, float))
+                   for v in flat):
+                return self._json({"error": "points are x, y pairs"}, 400)
+            nums = [float(v) for v in flat]
+            if not all(math.isfinite(v) for v in nums):
+                return self._json({"error": "points are x, y pairs"}, 400)
+            nums = [min(1.0, max(0.0, v)) for v in nums]
+            points = list(zip(nums[0::2], nums[1::2]))
+            if op == "move":
+                args = points[0] + (tool, color, size)
+            else:
+                sid = body.get("id")
+                if isinstance(sid, bool) or not isinstance(sid, int):
+                    return self._json({"error": "which stroke?"}, 400)
+                args = (sid, tool, color, size, points, bool(body.get("end")))
+        if not draw_allowed():
+            return self._json({"error": "too many"}, 429)
+        if self.drawing is None:
+            return self._json({"shown": False, "painters": 0, "full": False})
+        if op == "leave":
+            self.drawing.leave(phone)
+            return self._json({})
+        if op == "clear":
+            return self._json(self.drawing.clear(phone))
+        if op == "sync":
+            return self._json(self.drawing.sync(phone))
+        if op == "move":
+            return self._json(self.drawing.move(phone, *args))
+        return self._json(self.drawing.stroke(phone, *args))
+
+    # -- the calibration wizard and the profiles it saves (calibrate.py,
+    #    profiles.py)
+
+    CALIBRATE_ITEM = {"id": "calibrate", "kind": "calibrate",
+                      "title": "Calibration"}
+
+    def _api_calibrate_start(self):
+        """Put the wizard's black screen on the projector. Through the
+        projectionist, like a film, so the lamp is lit and the input chosen;
+        the page watches /api/status for "calibrating". Asking again while it
+        is already up is not an error: a phone that reloads mid-wizard asks
+        again."""
+        if self.calibration is None:
+            return self._json({"error": "Calibration is not set up here."}, 404)
+        state = self.projectionist.state()
+        item = self.projectionist.current_item() or {}
+        if state == "calibrating" or (state == "preparing" and
+                                      item.get("kind") == "calibrate"):
+            return self._json({"ok": True, "state": state})
+        try:
+            self.projectionist.begin(dict(self.CALIBRATE_ITEM))
+        except Busy as exc:
+            return self._json({"error": str(exc)}, 409)
+        return self._json({"ok": True, "state": self._state()})
+
+    def _api_calibrate_socket(self):
+        """The wizard's telemetry and scene, up from the phone. One thread per
+        socket, like the gamepad's."""
+        if self.calibration is None:
+            return self._json({"error": "Calibration is not set up here."}, 404)
+        conn = ws.accept(self)
+        if conn is None:
+            return None
+        self.calibration.serve(conn)
+        return None
+
+    def _api_profiles(self):
+        if self.profiles is None:
+            return self._json({"profiles": []})
+        return self._json({"profiles": self.profiles.list()})
+
+    def _api_profile_get(self, ident):
+        if self.profiles is None or not profiles_mod.ID_RE.match(ident):
+            return self._json({"error": "not found"}, 404)
+        profile = self.profiles.get(ident)
+        if profile is None:
+            return self._json({"error": "not found"}, 404)
+        return self._json(profile)
+
+    def _api_profile_save(self, ident):
+        if self.profiles is None:
+            return self._json({"error": "Profiles are not set up here."}, 404)
+        if not profiles_mod.ID_RE.match(ident):
+            return self._json({"error": "That is not a phone id."}, 400)
+        try:
+            profile = profiles_mod.validate(self._body())
+            saved = self.profiles.save(ident, profile)
+        except ValueError as exc:
+            return self._json({"error": str(exc)}, 400)
+        log("calibration profile saved for %s (%s)", ident, saved["name"])
+        return self._json(saved)
 
     def _api_admin_tls(self):
         """The HTTPS certificate as the admin app's Device page shows it: off,
@@ -860,6 +1092,15 @@ class Handler(BaseHTTPRequestHandler):
         raw = body.get("films")
         if not isinstance(raw, list):
             return self._json({"error": "films must be a list."}, 400)
+        # Which kind of row this batch is: 'film' unless the admin app says
+        # otherwise, so an older admin app is still a film push. Every entry
+        # must be that kind, because a reconcile only deletes rows of the
+        # batch's kind -- a batch that mixed them could not say which rows its
+        # absence was meant to remove.
+        kind = body.get("kind", "film")
+        if kind not in KINDS:
+            return self._json({"error": "kind must be one of %s."
+                                        % ", ".join(KINDS)}, 400)
         if len(raw) > ADMIN_SYNC_MAX:
             return self._json(
                 {"error": "That is more than %d films." % ADMIN_SYNC_MAX}, 400)
@@ -868,7 +1109,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(entry, dict):
                 return self._json(
                     {"error": "Film %d is not an object." % index}, 400)
-            film, error = self._sync_film(entry)
+            film, error = self._sync_film(entry, kind)
             if error:
                 return self._json({"error": "Film %d: %s" % (index, error)}, 400)
             if film["id"] in seen:
@@ -877,8 +1118,8 @@ class Handler(BaseHTTPRequestHandler):
                               % (index, film["id"])}, 400)
             seen.add(film["id"])
             films.append(film)
-        written, removed = self.library.sync(films,
-                                             bool(body.get("reconcile")))
+        written, removed = self.library.sync(
+            films, bool(body.get("reconcile")), kind)
         return self._json({"written": written, "removed": removed})
 
     def _api_admin_films_delete(self):
@@ -914,8 +1155,13 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"removed": self.library.delete(ids)})
 
     @staticmethod
-    def _sync_film(entry):
+    def _sync_film(entry, kind="film"):
         """One film's row, coerced and proved. Returns (film, error).
+
+        `kind` is the batch's. An entry may repeat it but not contradict it.
+        A game is held to its own rules on top of the shared ones: a `system`
+        from GAME_SYSTEMS, a ROM whose extension that system accepts, and no
+        subtitles or prepared audio, because a game's sound is made live.
 
         Every path here is checked with the same Library._under_root the player
         uses, against the real library root -- so a `rel` of "../../etc/passwd"
@@ -923,6 +1169,10 @@ class Handler(BaseHTTPRequestHandler):
         The coercion is the boundary work /api/volume does for a delta, applied
         to a bigger shape.
         """
+        # Resolved, unlike the reads in library.py: a sync is one POST from the
+        # admin app, which has just read the share itself, so the NAS is up --
+        # and refusing a symlink out of the library before it becomes a row is
+        # worth the stats.
         root = os.path.realpath(LIBRARY)
 
         def under(rel):
@@ -930,7 +1180,9 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             if os.path.isabs(rel):
                 return None
-            return Library._under_root(root, rel)
+            if Library._under_root(root, rel) is None:
+                return None
+            return resolve_inside(os.path.join(root, rel))
 
         ident = entry.get("id")
         if not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{16}", ident):
@@ -946,6 +1198,23 @@ class Handler(BaseHTTPRequestHandler):
         title = str(entry.get("title") or "").strip()
         if not title:
             return None, "title is required."
+        if entry.get("kind", kind) != kind:
+            return None, "kind is %r, but this batch is %r." % (
+                entry.get("kind"), kind)
+        system, players = None, None
+        if kind == "game":
+            system = entry.get("system")
+            if system not in GAME_SYSTEMS:
+                return None, "system must be one of %s." % ", ".join(
+                    sorted(GAME_SYSTEMS))
+            if not media_rel.lower().endswith(GAME_SYSTEMS[system]):
+                return None, "a %s game must be a %s file." % (
+                    system, " or ".join(GAME_SYSTEMS[system]))
+            if entry.get("subtitles") or entry.get("audio"):
+                return None, "a game has no subtitles or audio tracks."
+            players = _int_or_none(entry.get("players")) or 1
+            if players not in (1, 2):
+                return None, "players must be 1 or 2."
 
         subs = []
         for sub in entry.get("subtitles") or ():
@@ -998,6 +1267,9 @@ class Handler(BaseHTTPRequestHandler):
             "genres": genres[:20],
             "subtitles": subs,
             "audio": audio,
+            "kind": kind,
+            "system": system,
+            "players": players,
         }, ""
 
     def _api_admin_thumb(self, ident):
@@ -1060,7 +1332,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "not found"}, 404)
         found = self.thumbs.get(ident)
         if found is None:
-            self.thumbs.request(ident)
+            # A ROM is not something mpv can grab a frame from, so a game with
+            # no uploaded poster keeps the placeholder rather than queueing an
+            # extraction that could only fail.
+            if item.get("kind") != "game":
+                self.thumbs.request(ident)
             # no-store, so the next request after the frame is extracted gets
             # the real thing without the page having to cache-bust.
             return self._send(200, placeholder_svg(item["title"]),
@@ -1264,7 +1540,28 @@ class Handler(BaseHTTPRequestHandler):
             # to match: "unavailable" still means "no library", so a page
             # cached from before this existed keeps working exactly as it did.
             "nas": self.nas.snapshot(),
+            # While a game is on: its system, how many pads it has, which of
+            # them a phone holds, and the sound's sample rate. Null otherwise.
+            # The pads themselves and the sound go over /api/game/socket.
+            "game": self.game.status() if self.game is not None else None,
         })
+
+    def _api_game_socket(self):
+        """The gamepad: button state up, the game's sound down, one
+        WebSocket per phone. See game.py and ws.py.
+
+        Open whether or not a game is running, so a phone that opens the
+        gamepad as the lamp warms up is already connected when the game
+        starts and is told its role then. This thread belongs to the socket
+        until it closes.
+        """
+        if self.game is None:
+            return self._json({"error": "Games are not set up here."}, 404)
+        conn = ws.accept(self)
+        if conn is None:
+            return None
+        self.game.serve(conn)
+        return None
 
     def _api_audio(self, ident, track):
         """One prepared audio track, streamed to one phone's headphones.
@@ -1287,7 +1584,11 @@ class Handler(BaseHTTPRequestHandler):
         if item is None or not 0 <= track < len(tracks):
             return self._json({"error": "not found"}, 404)
 
-        path = tracks[track]["path"]
+        # The row's path was checked by its text; this is where a symlink on
+        # the share gets its say, right before the file is opened.
+        path = resolve_inside(tracks[track]["path"])
+        if path is None:
+            return self._json({"error": "not found"}, 404)
         try:
             stat = os.stat(path)
             handle = open(path, "rb")

@@ -41,12 +41,35 @@ export interface LibraryItem {
   /** 0 for specials. Present whenever `series` is. */
   season?: number | null;
   episode?: number | null;
+  /** "game" on a game, absent on a film. A game goes on the Games shelf and
+   * starts the gamepad rather than the remote. */
+  kind?: "game";
+  /** Which console a game is for: "nes", "gb", "gbc" or "sms". */
+  system?: string;
+  /** How many controllers a game uses, 1 or 2. */
+  players?: number;
 }
 
 export interface Projector {
   model: string;
   power: string;
   fault: string;
+}
+
+/** One row group in the projector settings view, as the driver describes it.
+ * `value` is "" when the projector would not say. */
+export interface ProjectorSetting {
+  name: string;
+  label: string;
+  value: string;
+  choices: { value: string; label: string }[];
+}
+
+/** GET /api/projector/settings. `settings` is empty unless the lamp is lit:
+ * in standby the projector answers nothing but power-on. */
+export interface ProjectorSettings {
+  power: string;
+  settings: ProjectorSetting[];
 }
 
 /** The machine the films live on. Shaped like Projector deliberately: the page
@@ -66,7 +89,11 @@ export type PlayerState =
   | "playing"
   | "paused"
   | "airplay"
-  | "unavailable";
+  | "unavailable"
+  /** A game is on the projector: the phones show the gamepad. */
+  | "gaming"
+  /** The calibration wizard's black screen is on the projector. */
+  | "calibrating";
 
 export interface Status {
   state: PlayerState;
@@ -96,6 +123,15 @@ export interface Status {
   /** Absent on a daemon from before wake-on-LAN existed, which is why the
    * presenter falls back to the plain sentence rather than assuming. */
   nas?: Nas;
+  /** While a game is on: its system, how many pads, which are held, and the
+   * sound's sample rate. Null otherwise, and absent on an older daemon. */
+  game?: {
+    system?: string;
+    players?: number;
+    seats?: boolean[];
+    listeners?: number;
+    rate?: number;
+  } | null;
 }
 
 export interface LibraryReply {

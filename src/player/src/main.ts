@@ -23,13 +23,30 @@ import { FilterSheet } from "./filter-sheet";
 import { EpisodeSheet } from "./episode-sheet";
 import { SheetManager } from "./sheet";
 import { SecretSheet, holdToOpen } from "./secret-menu";
+import { ProjectorSheet } from "./projector-sheet";
 import { PointerSender, PointerSheet, type Orientation } from "./pointer";
-import { browserStorage } from "./prefs";
+import { DrawSender, DrawSheet } from "./draw";
+import {
+  browserStorage,
+  loadPhoneId,
+  loadProfileJson,
+  loadShelf,
+  savePhoneId,
+  saveProfileJson,
+  saveShelf,
+} from "./prefs";
+import { CalibrateSheet, type Reading } from "./calibrate";
+import { CalibrateLink, calibrateUrl } from "./calibrate-link";
+import { type Profile, makePhoneId, parseProfile } from "./calibration";
 import { TimeDriver } from "./time-driver";
 import { Poller } from "./poller";
 import { toggleClass } from "./dom";
 import { installStyles } from "./styles";
 import type { Status } from "./types";
+import { GameAudio, type AudioContextLike } from "./game-audio";
+import { GameLink, socketUrl, type SocketLike } from "./game-link";
+import { GamepadView } from "./gamepad";
+import type { Tilt } from "./tilt-pad";
 
 function boot(): void {
   const doc = document;
@@ -140,6 +157,13 @@ function boot(): void {
     power: (on) => api.projectorPower(on),
     wakeClock: () => api.wakeClock(),
     openPointer: () => sheets.showPointer(true),
+    openCalibrate: () => sheets.showCalibrate(true),
+    openProjector: () => sheets.showProjector(true),
+  });
+  const projectorSheet = new ProjectorSheet(doc, {
+    load: () => api.projectorSettings(),
+    change: (name, value) => api.projectorSetting(name, value),
+    back: () => sheets.showSecret(true),
   });
   const pointerSender = new PointerSender({
     post: (sample) => api.pointer(sample),
@@ -153,20 +177,26 @@ function boot(): void {
     typeof DeviceOrientationEvent !== "undefined"
       ? (DeviceOrientationEvent as unknown as Asking)
       : null;
+  const tiltAvailable = window.isSecureContext && orientation !== null;
+  const requestTilt =
+    orientation && typeof orientation.requestPermission === "function"
+      ? () =>
+          orientation.requestPermission!().then(
+            (answer) => answer === "granted",
+            () => false,
+          )
+      : undefined;
+  const screenAngle = (): number =>
+    screen.orientation?.angle ??
+    Number((window as unknown as { orientation?: number }).orientation) ??
+    0;
   const pointerSheet = new PointerSheet(doc, {
     sender: pointerSender,
     storage: browserStorage(),
     schedule: (fn, ms) => window.setTimeout(fn, ms),
     cancel: (id) => window.clearTimeout(id),
-    tiltAvailable: window.isSecureContext && orientation !== null,
-    requestTilt:
-      orientation && typeof orientation.requestPermission === "function"
-        ? () =>
-            orientation.requestPermission!().then(
-              (answer) => answer === "granted",
-              () => false,
-            )
-        : undefined,
+    tiltAvailable,
+    requestTilt,
     listenTilt: (fn: (o: Orientation) => void) => {
       const onTurn = (ev: DeviceOrientationEvent): void => {
         if (ev.alpha !== null && ev.beta !== null) {
@@ -178,20 +208,173 @@ function boot(): void {
     },
   });
 
+  // --- the gamepad ---------------------------------------------------------
+  const gameAudio = new GameAudio({
+    makeContext: () => {
+      const Ctx =
+        (window as unknown as { AudioContext?: new () => AudioContextLike }).AudioContext ||
+        (window as unknown as { webkitAudioContext?: new () => AudioContextLike })
+          .webkitAudioContext;
+      return Ctx ? new Ctx() : null;
+    },
+    session: (navigator as unknown as { audioSession?: { type: string } }).audioSession ?? null,
+  });
+  const gameLink = new GameLink({
+    open: (url) => new WebSocket(url) as unknown as SocketLike,
+    url: socketUrl(window.location),
+    schedule: (fn, ms) => window.setTimeout(fn, ms),
+    cancel: (id) => window.clearTimeout(id),
+    every: (fn, ms) => window.setInterval(fn, ms),
+    stopEvery: (id) => window.clearInterval(id),
+    onRole: (role, info) => gamepad.onRole(role, info),
+    onSound: (pcm) => gameAudio.push(pcm),
+  });
+  const gamepad = new GamepadView(doc, {
+    link: gameLink,
+    audio: gameAudio,
+    tiltAvailable,
+    requestTilt,
+    listenTilt: (fn: (t: Tilt) => void) => {
+      const onTurn = (ev: DeviceOrientationEvent): void => {
+        if (ev.beta !== null && ev.gamma !== null) {
+          fn({ beta: ev.beta, gamma: ev.gamma });
+        }
+      };
+      window.addEventListener("deviceorientation", onTurn);
+      return () => window.removeEventListener("deviceorientation", onTurn);
+    },
+    angle: screenAngle,
+    stop: () => {
+      void api.stop().then((r) => onStatus(r.data as unknown as Status));
+    },
+    schedule: (fn, ms) => window.setTimeout(fn, ms),
+    cancel: (id) => window.clearTimeout(id),
+    vibrate:
+      typeof navigator.vibrate === "function" ? (ms) => void navigator.vibrate(ms) : undefined,
+  });
+
+  // --- the calibration wizard, and this phone's profile -----------------------
+  // The profile is applied as soon as the page has one: from storage at once,
+  // then from the stick, which is the copy that survives Safari clearing site
+  // data. A phone with neither aims and tilts with the defaults.
+  const storage = browserStorage();
+  let phoneId = loadPhoneId(storage, () => makePhoneId());
+  let profile: Profile | null = parseProfile(loadProfileJson(storage));
+  const applyProfile = (p: Profile | null): void => {
+    profile = p;
+    pointerSheet.calibration = p?.pointer ?? null;
+    gamepad.setCalibration(p?.tilt ?? null, p?.buttons ?? null);
+  };
+  const refreshProfile = (): void => {
+    void api.profile(phoneId).then(
+      (raw) => {
+        const p = parseProfile(raw);
+        if (p) {
+          saveProfileJson(storage, p);
+          applyProfile(p);
+        }
+      },
+      () => undefined,
+    );
+  };
+  const calibrateLink = new CalibrateLink({
+    open: (url) => new WebSocket(url) as unknown as SocketLike,
+    url: calibrateUrl(window.location),
+    schedule: (fn, ms) => window.setTimeout(fn, ms),
+    cancel: (id) => window.clearTimeout(id),
+    every: (fn, ms) => window.setInterval(fn, ms),
+    stopEvery: (id) => window.clearInterval(id),
+  });
+  const calibrateSheet = new CalibrateSheet(doc, {
+    api: {
+      start: () => api.calibrateStart(),
+      profiles: () => api.profiles(),
+      save: (id, body) => api.saveProfile(id, body),
+    },
+    link: calibrateLink,
+    phoneId: () => phoneId,
+    adoptId: (id) => {
+      phoneId = id;
+      savePhoneId(storage, id);
+      refreshProfile();
+    },
+    current: () => profile,
+    onSaved: (p) => {
+      saveProfileJson(storage, p);
+      applyProfile(p);
+    },
+    tiltAvailable,
+    requestTilt,
+    listenTilt: (fn: (r: Reading) => void) => {
+      const onTurn = (ev: DeviceOrientationEvent): void => {
+        if (ev.beta !== null && ev.gamma !== null) {
+          fn({ alpha: ev.alpha, beta: ev.beta, gamma: ev.gamma });
+        }
+      };
+      window.addEventListener("deviceorientation", onTurn);
+      return () => window.removeEventListener("deviceorientation", onTurn);
+    },
+    angle: screenAngle,
+    now: () => performance.now(),
+    close: () => sheets.showCalibrate(false),
+  });
+  applyProfile(profile);
+  refreshProfile();
+
+  // --- drawing on the film, from the now-playing view's Draw button --------
+  // It moves a cursor the way the pointer moves its dot, so it takes the
+  // pointer's tilt plumbing and this phone's pointer calibration. The sender
+  // is told about replies through the sheet, and the sheet sends through the
+  // sender, so one of them has to be declared first.
+  let drawSheet: DrawSheet | null = null;
+  const drawSender = new DrawSender({
+    post: (body) => api.draw(body),
+    now: () => performance.now(),
+    schedule: (fn, ms) => window.setTimeout(fn, ms),
+    phone: () => phoneId,
+    cursor: () => drawSheet?.cursorNow ?? null,
+    onReply: (r) => drawSheet?.onReply(r),
+  });
+  const drawing = new DrawSheet(doc, {
+    sender: drawSender,
+    storage,
+    tiltAvailable,
+    requestTilt,
+    listenTilt: (fn: (o: Orientation) => void) => {
+      const onTurn = (ev: DeviceOrientationEvent): void => {
+        if (ev.alpha !== null && ev.beta !== null) {
+          fn({ alpha: ev.alpha, beta: ev.beta });
+        }
+      };
+      window.addEventListener("deviceorientation", onTurn);
+      return () => window.removeEventListener("deviceorientation", onTurn);
+    },
+    calibration: () => profile?.pointer ?? null,
+  });
+  drawSheet = drawing;
+
   const sheets = new SheetManager(doc, {
     sound: soundSheet.root,
     subs: subsSheet.root,
     filter: filterSheet.root,
     episodes: episodeSheet.root,
     secret: secretSheet.root,
+    projector: projectorSheet.root,
     pointer: pointerSheet.root,
+    draw: drawing.root,
+    calibrate: calibrateSheet.root,
     onSoundOpen: () => soundSheet.paint(),
     onSubsOpen: () => subsSheet.paint(),
     onFilterOpen: () => filterSheet.paint(),
     onEpisodesOpen: () => episodeSheet.paint(),
     onSecretOpen: () => secretSheet.opened(),
+    onProjectorOpen: () => projectorSheet.opened(),
     onPointerOpen: () => pointerSheet.paint(),
     onPointerClose: () => pointerSheet.closed(),
+    onDrawOpen: () => drawing.opened(),
+    onDrawClose: () => drawing.closed(),
+    onCalibrateOpen: () => calibrateSheet.opened(),
+    onCalibrateClose: () => calibrateSheet.closed(),
   });
 
   // A tile is a film to play or a series to choose from. The model knows which,
@@ -205,7 +388,10 @@ function boot(): void {
       play(id);
     }
   };
-  const libraryView = new LibraryView(doc, model, stamp, openTile, sheets.filterBtn);
+  model.setShelf(loadShelf(browserStorage()));
+  const libraryView = new LibraryView(doc, model, stamp, openTile, sheets.filterBtn, Date.now, (shelf) =>
+    saveShelf(browserStorage(), shelf),
+  );
 
   // The one control that is not a playback button, so it is not the Controls'
   // business -- but it wants the same double-tap lock, for the same reason:
@@ -241,12 +427,14 @@ function boot(): void {
     filterBtn: sheets.filterBtn,
     subsBtn: sheets.subsBtn,
     wakeNas,
+    gamepad,
   });
 
   const hold = {
     schedule: (fn: () => void, ms: number) => window.setTimeout(fn, ms),
     cancel: (id: number) => window.clearTimeout(id),
   };
+  presenter.playing.draw.addEventListener("click", () => sheets.showDraw(true));
   for (const brand of [libraryView.brand, presenter.playing.brand]) {
     holdToOpen(brand, () => sheets.showSecret(true), hold);
   }
@@ -285,10 +473,14 @@ function boot(): void {
     filterSheet.root,
     episodeSheet.root,
     secretSheet.root,
+    projectorSheet.root,
     pointerSheet.root,
+    drawing.root,
+    calibrateSheet.root,
     libraryView.root,
     presenter.preparing.root,
     presenter.playing.root,
+    gamepad.root,
   ]) {
     doc.body.appendChild(el);
   }
@@ -332,6 +524,7 @@ function boot(): void {
     if (sheets.secretOpen) {
       secretSheet.paint();
     }
+    calibrateSheet.onStatus(s);
     // Only repainted when whether a film is up changes: a repaint rebuilds the
     // settings, and doing that under a finger on the speed slider every poll
     // would snatch it away.
@@ -340,8 +533,16 @@ function boot(): void {
     if (sheets.pointerOpen && pointerSheet.playingNow !== wasPlaying) {
       pointerSheet.paint();
     }
+    const wasDrawing = drawing.playingNow;
+    drawing.onStatus(s);
+    if (sheets.drawOpen && drawing.playingNow !== wasDrawing) {
+      drawing.paint();
+    }
     const onGrid =
-      s.state !== "playing" && s.state !== "paused" && s.state !== "preparing";
+      s.state !== "playing" &&
+      s.state !== "paused" &&
+      s.state !== "preparing" &&
+      s.state !== "gaming";
     if (onGrid) {
       // The film went away -- it ended, or somebody else stopped it. A skip
       // queued against a timeline that no longer exists must not be sent.
@@ -391,6 +592,11 @@ function boot(): void {
     const item = model.all.find((i) => i.id === id);
     if (!item) {
       return;
+    }
+    // A game wants the sound and the tilt switched on, and a phone only allows
+    // either from inside a tap. This is that tap.
+    if (item.kind === "game") {
+      gamepad.prime();
     }
     // Drawn before the POST answers, with the poster the grid already has, so
     // the tap makes a picture of the right film immediately.

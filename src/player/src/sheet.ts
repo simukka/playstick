@@ -144,19 +144,44 @@ export interface SheetManagerDeps {
   episodes: HTMLElement;
   /** The menu in the logo, and the pointer it opens -- see secret-menu.ts. */
   secret: HTMLElement;
+  /** The projector's own settings, behind the gear in the logo's menu. */
+  projector: HTMLElement;
   pointer: HTMLElement;
+  /** The drawing sheet the now-playing view's Draw button opens -- see
+   * draw.ts. */
+  draw: HTMLElement;
+  /** The calibration wizard the menu opens -- see calibrate.ts. */
+  calibrate: HTMLElement;
   onSoundOpen: () => void;
   onSubsOpen: () => void;
   onFilterOpen: () => void;
   onEpisodesOpen: () => void;
   onSecretOpen: () => void;
+  onProjectorOpen: () => void;
   onPointerOpen: () => void;
+  onDrawOpen: () => void;
+  /** Told when the drawing sheet goes away, so the phone stops counting as a
+   * painter. */
+  onDrawClose?: () => void;
+  onCalibrateOpen: () => void;
+  /** Told when the calibration sheet goes away: the black screen on the
+   * projector goes with it. */
+  onCalibrateClose?: () => void;
   /** Told when the pointer sheet goes away, however it goes: the dot it drew
    * should not stay on the film. */
   onPointerClose?: () => void;
 }
 
-type SheetName = "sound" | "subs" | "filter" | "episodes" | "secret" | "pointer";
+type SheetName =
+  | "sound"
+  | "subs"
+  | "filter"
+  | "episodes"
+  | "secret"
+  | "projector"
+  | "pointer"
+  | "draw"
+  | "calibrate";
 
 export class SheetManager {
   /** The chrome, mounted by the composition root. */
@@ -170,6 +195,8 @@ export class SheetManager {
   private readonly roots: Record<SheetName, HTMLElement>;
   private readonly opened: Record<SheetName, () => void>;
   private readonly onPointerClose?: () => void;
+  private readonly onCalibrateClose?: () => void;
+  private readonly onDrawClose?: () => void;
 
   constructor(doc: Document, deps: SheetManagerDeps) {
     this.roots = {
@@ -178,16 +205,24 @@ export class SheetManager {
       filter: deps.filter,
       episodes: deps.episodes,
       secret: deps.secret,
+      projector: deps.projector,
       pointer: deps.pointer,
+      draw: deps.draw,
+      calibrate: deps.calibrate,
     };
     this.onPointerClose = deps.onPointerClose;
+    this.onCalibrateClose = deps.onCalibrateClose;
+    this.onDrawClose = deps.onDrawClose;
     this.opened = {
       sound: deps.onSoundOpen,
       subs: deps.onSubsOpen,
       filter: deps.onFilterOpen,
       episodes: deps.onEpisodesOpen,
       secret: deps.onSecretOpen,
+      projector: deps.onProjectorOpen,
       pointer: deps.onPointerOpen,
+      draw: deps.onDrawOpen,
+      calibrate: deps.onCalibrateOpen,
     };
 
     // Left empty: main.ts paints it with the speaker or the crossed-out speaker
@@ -234,12 +269,23 @@ export class SheetManager {
   get secretOpen(): boolean {
     return this.isOpen("secret");
   }
+  get projectorOpen(): boolean {
+    return this.isOpen("projector");
+  }
   get pointerOpen(): boolean {
     return this.isOpen("pointer");
+  }
+  get drawOpen(): boolean {
+    return this.isOpen("draw");
+  }
+  get calibrateOpen(): boolean {
+    return this.isOpen("calibrate");
   }
 
   show(name: SheetName, on: boolean): void {
     const pointerWasOpen = this.isOpen("pointer");
+    const drawWasOpen = this.isOpen("draw");
+    const calibrateWasOpen = this.isOpen("calibrate");
     for (const key of Object.keys(this.roots) as SheetName[]) {
       toggleClass(this.roots[key], "on", on && key === name);
     }
@@ -250,6 +296,12 @@ export class SheetManager {
     );
     if (pointerWasOpen && !this.isOpen("pointer")) {
       this.onPointerClose?.();
+    }
+    if (calibrateWasOpen && !this.isOpen("calibrate")) {
+      this.onCalibrateClose?.();
+    }
+    if (drawWasOpen && !this.isOpen("draw")) {
+      this.onDrawClose?.();
     }
     if (on) {
       this.opened[name]();
@@ -271,18 +323,35 @@ export class SheetManager {
   showSecret(on: boolean): void {
     this.show("secret", on);
   }
+  showProjector(on: boolean): void {
+    this.show("projector", on);
+  }
   showPointer(on: boolean): void {
     this.show("pointer", on);
+  }
+  showDraw(on: boolean): void {
+    this.show("draw", on);
+  }
+  showCalibrate(on: boolean): void {
+    this.show("calibrate", on);
   }
 
   closeAll(): void {
     const pointerWasOpen = this.isOpen("pointer");
+    const drawWasOpen = this.isOpen("draw");
+    const calibrateWasOpen = this.isOpen("calibrate");
     for (const key of Object.keys(this.roots) as SheetName[]) {
       toggleClass(this.roots[key], "on", false);
     }
     toggleClass(this.scrim, "on", false);
     if (pointerWasOpen) {
       this.onPointerClose?.();
+    }
+    if (calibrateWasOpen) {
+      this.onCalibrateClose?.();
+    }
+    if (drawWasOpen) {
+      this.onDrawClose?.();
     }
   }
 }

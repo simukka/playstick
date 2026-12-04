@@ -18,7 +18,11 @@ import { SUBS_CSS } from "./subs-sheet";
 import { FILTER_CSS } from "./filter-sheet";
 import { EPISODE_CSS } from "./episode-sheet";
 import { SECRET_CSS } from "./secret-menu";
+import { PROJECTOR_CSS } from "./projector-sheet";
 import { POINTER_CSS } from "./pointer";
+import { DRAW_CSS } from "./draw";
+import { GAMEPAD_CSS } from "./gamepad";
+import { CALIBRATE_CSS } from "./calibrate";
 
 /* Everything here is sized for a child holding a phone in a dark room. The
    poster tiles are the buttons, and the play/pause control is 40% of the
@@ -75,7 +79,11 @@ export const CSS = [
   FILTER_CSS,
   EPISODE_CSS,
   SECRET_CSS,
+  PROJECTOR_CSS,
   POINTER_CSS,
+  DRAW_CSS,
+  GAMEPAD_CSS,
+  CALIBRATE_CSS,
 ].join("\n");
 
 /** Put the stylesheet in the head. Called first, before any view is built. */
