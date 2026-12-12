@@ -44,7 +44,7 @@ a machine that did not change.
 # from somewhere else -- the metadata corrections in `override` and the record
 # of what is on the NAS exist nowhere but here -- so a migration that drops
 # data is a migration that loses it.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 SCHEMA = """
@@ -348,9 +348,20 @@ CREATE TABLE game (
 """
 
 
+# Where a film's subtitle came from. 'prep' is one the preparer extracted from
+# the film or found beside it; 'opensubtitles' is one somebody chose by hand in
+# "Find subtitles...". The distinction is what a re-prepare needs: it replaces
+# the preparer's own rows wholesale, and must leave a download alone -- dropping
+# its row would leave the file for the orphan sweep to delete, and the choice
+# somebody made would be gone with nothing to say so.
+SUBTITLE_ORIGIN = """
+ALTER TABLE prepared_subtitle ADD COLUMN origin TEXT NOT NULL DEFAULT 'prep';
+"""
+
+
 # Applied in order to bring a database forward. Index 0 creates everything from
 # nothing; later entries are the deltas. Keep them append-only.
-MIGRATIONS = (SCHEMA, EPISODES, SERIES, DEPLOY_VARS, GAMES)
+MIGRATIONS = (SCHEMA, EPISODES, SERIES, DEPLOY_VARS, GAMES, SUBTITLE_ORIGIN)
 
 # Where two branches numbered their own migrations. cleanup-src made 3 SERIES
 # and 4 DEPLOY_VARS; games made 3 GAMES, and shipped in 1.1.0 and 1.1.1. So a

@@ -84,7 +84,11 @@ def film_payload(db, ident):
         "series": row["series"],
         "season": row["season"],
         "episode": row["episode"],
-        "subtitles": kids["subtitles"],
+        # Path and language only. Where a subtitle came from is this
+        # machine's business -- the stick plays a download and an extraction
+        # the same way.
+        "subtitles": [{"rel": t["rel"], "lang": t["lang"]}
+                      for t in kids["subtitles"]],
         "audio": [{"n": t["n"], "rel": t["rel"], "lang": t["lang"],
                    "title": t["title"], "channels": t["channels"],
                    "default": bool(t["is_default"]), "offset": t["offset"]}

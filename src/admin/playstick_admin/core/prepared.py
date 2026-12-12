@@ -92,12 +92,25 @@ def record(db, ident, movie, media_rel, source_rel, bytes_on_nas=0,
             "INSERT OR IGNORE INTO prepared_genre (item_id, genre, pos) "
             "VALUES (?, ?, ?)",
             [(ident, g, i) for i, g in enumerate(movie.get("genres") or ())])
-        conn.execute("DELETE FROM prepared_subtitle WHERE item_id = ?", (ident,))
+        #
+        # Except a subtitle somebody downloaded: the preparer never heard of
+        # it, so its list never carries it, and a re-prepare replacing the
+        # rows wholesale would drop it -- see schema.SUBTITLE_ORIGIN. Only the
+        # preparer's own rows are replaced; a download stays, after them.
+        conn.execute("DELETE FROM prepared_subtitle WHERE item_id = ? "
+                     "AND origin = 'prep'", (ident,))
         conn.executemany(
-            "INSERT OR IGNORE INTO prepared_subtitle (item_id, rel, lang, pos) "
-            "VALUES (?, ?, ?, ?)",
-            [(ident, s["rel"].replace("\\", "/"), s.get("lang") or "und", i)
+            "INSERT OR IGNORE INTO prepared_subtitle "
+            "(item_id, rel, lang, pos, origin) VALUES (?, ?, ?, ?, ?)",
+            [(ident, s["rel"].replace("\\", "/"), s.get("lang") or "und", i,
+              s.get("origin") or "prep")
              for i, s in enumerate(movie.get("subtitles") or ())])
+        kept = conn.execute(
+            "SELECT rel FROM prepared_subtitle WHERE item_id = ? "
+            "ORDER BY origin != 'prep', pos, rel", (ident,)).fetchall()
+        conn.executemany(
+            "UPDATE prepared_subtitle SET pos = ? WHERE item_id = ? AND rel = ?",
+            [(i, ident, r["rel"]) for i, r in enumerate(kept)])
         conn.execute("DELETE FROM prepared_audio WHERE item_id = ?", (ident,))
         conn.executemany(
             "INSERT OR IGNORE INTO prepared_audio (item_id, n, rel, lang, "
@@ -135,14 +148,15 @@ def all_prepared(db):
 
 def children(db, ident):
     """The genres, subtitles and audio tracks of one film, in the shapes the
-    device payload wants them."""
+    device payload wants them -- but for a subtitle's `origin`, which is this
+    app's own and which sync.film_payload leaves out."""
     return {
         "genres": [r["genre"] for r in db.query(
             "SELECT genre FROM prepared_genre WHERE item_id = ? ORDER BY pos",
             (ident,))],
         "subtitles": [dict(r) for r in db.query(
-            "SELECT rel, lang FROM prepared_subtitle WHERE item_id = ? "
-            "ORDER BY pos", (ident,))],
+            "SELECT rel, lang, origin FROM prepared_subtitle "
+            "WHERE item_id = ? ORDER BY pos", (ident,))],
         "audio": [dict(r) for r in db.query(
             "SELECT n, rel, lang, title, channels, is_default, offset "
             "FROM prepared_audio WHERE item_id = ? ORDER BY n", (ident,))],
@@ -174,6 +188,40 @@ def forget(db, ident):
     with db.write() as conn:
         conn.execute("DELETE FROM prepared WHERE item_id = ?", (ident,))
         conn.execute("DELETE FROM poster WHERE item_id = ?", (ident,))
+
+
+def add_subtitle(db, ident, rel, lang, origin):
+    """One more subtitle for a prepared film, after the ones it has.
+
+    A row of its own rather than a fresh record(): nothing else about the film
+    changed, and record() rewrites every column from a movie dict this caller
+    would have to rebuild from the row -- each column it forgot, lost. The film
+    is marked unpushed, because the stick has not heard of the new track.
+    """
+    with db.write() as conn:
+        last = conn.execute(
+            "SELECT COALESCE(MAX(pos), -1) FROM prepared_subtitle "
+            "WHERE item_id = ?", (ident,)).fetchone()[0]
+        conn.execute(
+            "INSERT INTO prepared_subtitle (item_id, rel, lang, pos, origin) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (item_id, rel) DO UPDATE SET "
+            "lang = excluded.lang, origin = excluded.origin",
+            (ident, rel.replace("\\", "/"), lang or "und", last + 1, origin))
+        conn.execute("UPDATE prepared SET pushed_at = NULL WHERE item_id = ?",
+                     (ident,))
+
+
+def forget_subtitle(db, ident, rel):
+    """Drop one subtitle row. True if there was one."""
+    with db.write() as conn:
+        gone = conn.execute(
+            "DELETE FROM prepared_subtitle WHERE item_id = ? AND rel = ?",
+            (ident, rel)).rowcount
+        if gone:
+            conn.execute(
+                "UPDATE prepared SET pushed_at = NULL WHERE item_id = ?",
+                (ident,))
+    return bool(gone)
 
 
 def mark_pushed(db, ident, when=None):

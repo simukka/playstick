@@ -87,8 +87,8 @@ export class SubsSheet {
     if (!this.tracks.length) {
       setText(
         this.note,
-        "This film has no subtitles the player can show. Run playstick-prep.py " +
-          "over the library to extract them.",
+        "This film has no subtitles the player can show. Find some with " +
+          "Find subtitles... on its row in the admin app's Library tab.",
       );
     }
   }
