@@ -32,6 +32,7 @@ prepared-but-not-pushed and `sync.push_pending` is the recovery.
 
 import logging
 import os
+import re
 import shlex
 import time
 
@@ -274,7 +275,8 @@ def refresh_metadata(db, ident, settings, client=None, report=None):
         "series": row["series"], "season": row["season"],
         "episode": row["episode"],
         "genres": prepared.children(db, ident)["genres"],
-        "subtitles": [{"rel": s["rel"], "lang": s["lang"]}
+        "subtitles": [{"rel": s["rel"], "lang": s["lang"],
+                       "origin": s["origin"]}
                       for s in prepared.children(db, ident)["subtitles"]],
         "phone_audio": [{"n": t["n"], "rel": t["rel"], "lang": t["lang"],
                          "title": t["title"], "channels": t["channels"],
@@ -291,6 +293,113 @@ def refresh_metadata(db, ident, settings, client=None, report=None):
         say("pushing", movie.get("title") or "")
         sync.push_one(client, db, ident)
     return {"id": ident, "title": movie.get("title")}
+
+
+# --- subtitles found by hand --------------------------------------------------
+
+# What a download is called on the share: beside the extracted ones, under a
+# name that cannot be one of theirs (<id>.<lang>.srt), and with the
+# OpenSubtitles file id in it so two downloads in one language do not collide.
+DOWNLOADED_SUB = "%s.%s.os%s.srt"
+
+
+def subtitle_query(db, ident, settings):
+    """What to ask OpenSubtitles about a prepared film, as search() keywords.
+
+    The hash is of the original -- see core.opensubtitles -- looked for where
+    the catalogue found it, then where the record says it is on the share. A
+    film whose original is on neither, unplugged or since deleted, is searched
+    by TMDb id or by title, and the result says so.
+    """
+    from . import opensubtitles
+    row = prepared.get(db, ident)
+    if row is None:
+        raise PrepareError("%s is not in this machine's library." % ident)
+    candidates = []
+    item = catalog.get_item(db, ident)
+    if item is not None and item["abs_path"]:
+        candidates.append(item["abs_path"])
+    if settings.nas_root and row["source_rel"]:
+        candidates.append(os.path.join(settings.nas_root,
+                                       row["source_rel"].replace("/", os.sep)))
+    moviehash = None
+    for path in candidates:
+        if os.path.isfile(path):
+            moviehash = opensubtitles.movie_hash(path)
+            if moviehash:
+                break
+    return {"moviehash": moviehash, "tmdb_id": row["tmdb_id"],
+            "query": row["title"], "year": row["year"]}
+
+
+def add_subtitle(db, ident, settings, data, lang, file_id, client=None):
+    """Put a downloaded subtitle on the share, record it, push the film.
+
+    `data` is UTF-8 SRT bytes (opensubtitles.to_srt_text). The same order as a
+    preparation: onto the share, then the row, then the stick -- a push that
+    fails leaves it recorded and waiting, which `sync.push_pending` sends.
+    """
+    if prepared.get(db, ident) is None:
+        raise PrepareError("%s is not in this machine's library." % ident)
+    nas_root = settings.nas_root
+    lang = re.sub(r"[^a-z0-9-]", "", (lang or "").lower()) or "und"
+    rel = "/".join((prep.WORK_DIR, "subs",
+                    DOWNLOADED_SUB % (ident, lang, int(file_id))))
+    # A staging directory of its own, so neither this nor a preparation of
+    # the same film running alongside can clear the other's away.
+    staging_id = ident + ".subtitle"
+    staging = nas_store.staging_for(nas_root, staging_id)
+    src = os.path.join(staging, rel.replace("/", os.sep))
+    try:
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        with open(src, "wb") as fh:
+            fh.write(data)
+        nas_store.place(nas_root, staging_id, [rel])
+    except OSError as exc:
+        raise PrepareError("could not write the subtitle to the share: %s"
+                           % exc) from exc
+    except nas_store.NasError as exc:
+        raise PrepareError(str(exc)) from exc
+    finally:
+        nas_store.discard_staging(nas_root, staging_id)
+    prepared.add_subtitle(db, ident, rel, lang, "opensubtitles")
+    LOG.info("added subtitle %s to %s", rel, ident)
+    return _push_after_subtitle(db, ident, settings, client, {"rel": rel})
+
+
+def remove_subtitle(db, ident, rel, settings, client=None):
+    """Take a downloaded subtitle away: the row, the file, then the stick.
+
+    Only a download. An extracted subtitle is the preparer's, and taking it
+    away here would last until the next preparation put it back.
+
+    The file goes before the stick hears, unlike a film's removal: the daemon
+    drops a subtitle whose file is missing when it starts a film, so a stick
+    that did not answer plays on without it rather than failing.
+    """
+    row = db.one("SELECT origin FROM prepared_subtitle "
+                 "WHERE item_id = ? AND rel = ?", (ident, rel))
+    if row is None:
+        raise PrepareError("That subtitle is not recorded for this film.")
+    if row["origin"] == "prep":
+        raise PrepareError("That subtitle came with the film; only one found "
+                           "on OpenSubtitles can be removed here.")
+    prepared.forget_subtitle(db, ident, rel)
+    nas_store.remove(settings.nas_root, [rel])
+    LOG.info("removed subtitle %s from %s", rel, ident)
+    return _push_after_subtitle(db, ident, settings, client, {"rel": rel})
+
+
+def _push_after_subtitle(db, ident, settings, client, result):
+    result = dict(result, pushed=False, push_error=None)
+    if client is not None and settings.device_url:
+        try:
+            sync.push_one(client, db, ident)
+        except DeviceError as exc:
+            result["push_error"] = str(exc)
+        else:
+            result["pushed"] = True
+    return result
 
 
 def remove(db, ident, settings, client=None):

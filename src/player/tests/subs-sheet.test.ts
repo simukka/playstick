@@ -56,7 +56,7 @@ describe("SubsSheet", () => {
     // the one row that undoes whatever the last person did.
     expect(h.labels()).toEqual(["Off"]);
     expect(h.doc.getElementById("subsNote")!.textContent).toContain(
-      "playstick-prep.py",
+      "Find subtitles...",
     );
   });
 

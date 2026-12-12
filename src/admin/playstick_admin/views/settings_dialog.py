@@ -3,8 +3,8 @@
 The first time, the form is a wizard in a window of its own: where the share
 and the stick are; how to log in to the stick, with a test; and the share as
 the stick mounts it. Afterwards it is the Settings tab under Config, all three
-on one page, plus the TMDb language and the repo root, which the first run
-leaves out because their defaults are right for nearly everybody.
+on one page, plus the TMDb language, the repo root and the OpenSubtitles login,
+which the first run leaves out because nothing needs them to get started.
 
 Every site value a deploy needs is set here and nowhere else -- core.site_vars
 writes them where actl hands them to Ansible. The NAS password goes to the
@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QFormLayout, QHBoxLayout,
 
 from .. import theme
 from ..bridges import net_worker
-from ..core import credentials, nas_mount, site_vars, ssh_check
+from ..core import credentials, nas_mount, opensubtitles, site_vars, ssh_check
 from .device_status_bar import COLOURS
 
 # Where a key comes from: an account, then Settings -- API on the site.
@@ -111,6 +111,15 @@ class SettingsForm(QWidget):
         self._tmdb = QLineEdit(settings.tmdb_key)
         self._tmdb_lang = QLineEdit(settings.tmdb_language)
         self._repo = _PathRow(settings.repo_root, pick_dir=True)
+        # OpenSubtitles, for "Find subtitles..." in the Library tab. The
+        # password field is never filled back in, like the NAS one.
+        self._os_key = QLineEdit(settings.opensubtitles_key)
+        self._os_user = QLineEdit(settings.opensubtitles_user)
+        self._os_password = QLineEdit()
+        self._os_password.setEchoMode(QLineEdit.Password)
+        self._os_password.setPlaceholderText("unchanged unless typed here")
+        self._os_langs = QLineEdit(settings.subtitle_languages)
+        self._os_langs.setPlaceholderText("en, or en,fi")
 
         basics = QWidget()
         form = QFormLayout(basics)
@@ -127,6 +136,16 @@ class SettingsForm(QWidget):
         if not first_run:
             form.addRow("TMDb language", self._tmdb_lang)
             form.addRow("Repo root (for deploys)", self._repo)
+            # Not on the first run either: nothing needs it to get started.
+            os_label = QLabel('<a href="%s">OpenSubtitles API key</a>'
+                              % opensubtitles.SIGNUP)
+            os_label.setOpenExternalLinks(True)
+            os_label.setToolTip("Free, with an OpenSubtitles account: "
+                                + opensubtitles.SIGNUP)
+            form.addRow(os_label, self._os_key)
+            form.addRow("OpenSubtitles username", self._os_user)
+            form.addRow("OpenSubtitles password", self._os_password)
+            form.addRow("Subtitle languages", self._os_langs)
 
         # --- logging in to it -----------------------------------------------
         self._ssh_user = QLineEdit(settings.ssh_user)
@@ -276,6 +295,10 @@ class SettingsForm(QWidget):
         self._tmdb.setText(s.tmdb_key)
         self._tmdb_lang.setText(s.tmdb_language)
         self._repo.edit.setText(s.repo_root)
+        self._os_key.setText(s.opensubtitles_key)
+        self._os_user.setText(s.opensubtitles_user)
+        self._os_langs.setText(s.subtitle_languages)
+        self._os_password.clear()
         self._ssh_user.setText(s.ssh_user)
         self._ssh_key.edit.setText(s.ssh_key)
         self._nas_server.setText(s.nas_server)
@@ -373,6 +396,10 @@ class SettingsForm(QWidget):
         s.tls_name = self._tls_name.text()
         if not self._first_run:
             s.repo_root = self._repo.edit.text().strip()
+            s.opensubtitles_key = self._os_key.text().strip()
+            s.opensubtitles_user = self._os_user.text().strip()
+            s.subtitle_languages = (self._os_langs.text().replace(" ", "")
+                                    .lower() or "en")
         site_vars.write_site(s)
         password = self._nas_password.text()
         try:
@@ -383,6 +410,14 @@ class SettingsForm(QWidget):
         except credentials.CredentialError as exc:
             QMessageBox.warning(self, "NAS password not saved", str(exc))
         self._nas_password.clear()
+        os_password = self._os_password.text()
+        if not self._first_run and os_password:
+            try:
+                credentials.set_opensubtitles_password(os_password)
+            except credentials.CredentialError as exc:
+                QMessageBox.warning(self, "OpenSubtitles password not saved",
+                                    str(exc))
+        self._os_password.clear()
         self.saved.emit()
 
 

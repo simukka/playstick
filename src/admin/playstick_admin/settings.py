@@ -224,6 +224,34 @@ class Settings:
     def tmdb_language(self, value):
         self._set("tmdb_language", value)
 
+    # OpenSubtitles, for "Find subtitles...". The key and username here; the
+    # password in the keyring, beside the NAS one -- see core.credentials.
+    @property
+    def opensubtitles_key(self):
+        return str(self._get("opensubtitles_key", ""))
+
+    @opensubtitles_key.setter
+    def opensubtitles_key(self, value):
+        self._set("opensubtitles_key", value)
+
+    @property
+    def opensubtitles_user(self):
+        return str(self._get("opensubtitles_user", ""))
+
+    @opensubtitles_user.setter
+    def opensubtitles_user(self, value):
+        self._set("opensubtitles_user", value)
+
+    @property
+    def subtitle_languages(self):
+        """Comma-separated ISO 639-1 codes to search in, as OpenSubtitles
+        takes them: "en", or "en,fi"."""
+        return str(self._get("subtitle_languages", "en"))
+
+    @subtitle_languages.setter
+    def subtitle_languages(self, value):
+        self._set("subtitle_languages", value)
+
     # The playstick checkout the Config tab edits and runs actl in. Defaults
     # to the one this app is running from, or for an installed copy to what
     # the .deb put in /usr/share/playstick -- see paths.py.

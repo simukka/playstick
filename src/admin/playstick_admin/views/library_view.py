@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout,
 from . import format as fmt
 from .device_status_bar import DeviceStatusBar
 from .metadata_editor import MetadataEditor
+from .subtitle_finder import SubtitleFinder
 from ..bridges import net_worker, poster_worker
 from ..core import device_library, pipeline, posters, prepared
 from ..core.device_client import DeviceClient, DeviceError
@@ -362,6 +363,17 @@ class LibraryTab(QWidget):
             return
         menu = QMenu(self)
         edit = menu.addAction("Edit details...")
+        subs = menu.addAction("Find subtitles...")
+        # Only for a film this machine prepared: the download goes beside its
+        # other files on the share, and only this database knows where those
+        # are. And only with a key, or the search has nobody to ask.
+        if not movie.get("in_admin_db"):
+            subs.setEnabled(False)
+            subs.setToolTip("This machine did not prepare it.")
+        elif not self._settings.opensubtitles_key:
+            subs.setEnabled(False)
+            subs.setToolTip("Set an OpenSubtitles API key in Config, Settings.")
+        menu.setToolTipsVisible(True)
         menu.addSeparator()
         clear = menu.addAction("Forget the poster on the stick")
         # Only for a film the stick actually has one for. A push deliberately
@@ -374,10 +386,20 @@ class LibraryTab(QWidget):
         chosen = menu.exec(self._table.viewport().mapToGlobal(point))
         if chosen is edit:
             self._edit_at(index)
+        elif chosen is subs:
+            self._find_subtitles(movie)
         elif chosen is clear:
             self._clear_poster(movie)
         elif chosen is remove:
             self._remove(movie)
+
+    def _find_subtitles(self, movie):
+        finder = SubtitleFinder(self._db, self._settings, self._monitor, movie,
+                                self)
+        finder.setAttribute(Qt.WA_DeleteOnClose)
+        finder.changed.connect(self.reload)
+        finder.show()
+        finder.search()
 
     def _clear_poster(self, movie):
         self._monitor.sync_begin("forgetting the poster for %s"
